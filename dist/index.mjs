@@ -1046,11 +1046,39 @@ function parseRunResult(json) {
 }
 //#endregion
 //#region src/lint.ts
-/** Runs `alint --format json` on the targets and returns the parsed result. */
-async function runAlint(command, targets, cwd) {
+/** Splits a whitespace/newline-delimited flags input into CLI arguments, respecting single and double quotes. */
+function parseFlags(input) {
+	const args = [];
+	let current = "";
+	let quote;
+	for (const ch of input) {
+		if (quote !== void 0) {
+			if (ch === quote) quote = void 0;
+			else current += ch;
+			continue;
+		}
+		if (ch === "\"" || ch === "'") {
+			quote = ch;
+			continue;
+		}
+		if (/\s/u.test(ch)) {
+			if (current.length > 0) {
+				args.push(current);
+				current = "";
+			}
+			continue;
+		}
+		current += ch;
+	}
+	if (current.length > 0) args.push(current);
+	return args;
+}
+/** Runs `alint --format json` with optional extra flags on the targets and returns the parsed result. */
+async function runAlint(command, targets, cwd, flags = []) {
 	const result = await x(command, [
 		"--format",
 		"json",
+		...flags,
 		...targets
 	], { nodeOptions: { cwd } });
 	if (result.exitCode !== 0 && result.exitCode !== 1) throw new Error(`alint exited with code ${result.exitCode}.\n${result.stderr || result.stdout}`);
@@ -1080,6 +1108,7 @@ async function run(env, cwd) {
 	const pullRequest = event.pull_request;
 	const sha = pullRequest?.head.sha ?? required(env, "GITHUB_SHA");
 	const toRepositoryPath = (filePath) => relative(workspace, resolve$1(cwd, filePath));
+	const extraFlags = parseFlags(env.INPUT_FLAGS ?? "");
 	const scope = await resolveScope(repository, event, env.INPUT_FILES ?? "", cwd, workspace);
 	const result = scope.targets.length === 0 ? {
 		diagnostics: [],
@@ -1087,7 +1116,7 @@ async function run(env, cwd) {
 			inputTokens: 0,
 			outputTokens: 0
 		}
-	} : await runAlint(required(env, "ALINT_COMMAND"), scope.targets, cwd);
+	} : await runAlint(required(env, "ALINT_COMMAND"), scope.targets, cwd, extraFlags);
 	const findings = toFindings(scope.changedLines === void 0 ? result.diagnostics : filterToChangedLines(result.diagnostics, scope.changedLines, toRepositoryPath), toRepositoryPath);
 	const title = formatTitle(findings);
 	const summary = formatSummary(findings, {

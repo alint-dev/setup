@@ -29,6 +29,19 @@ inputs:
       Complete alint provider configuration in TOML. Use it instead of provider-endpoint when a
       model needs aliases, capabilities, or default parameters.
     default: ''
+  oidc-to:
+    description: >-
+      Base URL of an alint GitHub App server (for example https://alint.moeru.ai) to fetch the
+      repository provider configuration via GitHub Actions OIDC.
+    default: ''
+  warmup-timeout:
+    description: >-
+      Maximum seconds to wait when warming up the model endpoint /models route. Set to 0 to skip.
+    default: '300'
+  flags:
+    description: >-
+      Extra CLI flags forwarded to alint, separated by spaces or lines (for example --rule-concurrency 16 --dirty).
+    default: ''
   files:
     description: >-
       Files or directories to lint, separated by spaces or lines. When empty, a pull request gets
@@ -61,9 +74,14 @@ runs:
         ALINT_API_KEY: ${{ inputs.api-key }}
         ALINT_CONFIG: ${{ inputs.provider-config }}
         ALINT_ENDPOINT: ${{ inputs.provider-endpoint }}
+        ALINT_OIDC_TO: ${{ inputs.oidc-to }}
       run: |
-        if [ -n "$ALINT_CONFIG" ] && [ -n "$ALINT_ENDPOINT" ]; then
-          echo "::error title=alint::Set provider-config or provider-endpoint, not the two."
+        sources=0
+        [ -n "$ALINT_CONFIG" ] && sources=$((sources + 1))
+        [ -n "$ALINT_ENDPOINT" ] && sources=$((sources + 1))
+        [ -n "$ALINT_OIDC_TO" ] && sources=$((sources + 1))
+        if [ "$sources" -gt 1 ]; then
+          echo "::error title=alint::Set only one of provider-config, provider-endpoint, or oidc-to."
           exit 1
         fi
 
@@ -77,8 +95,116 @@ runs:
           echo "skip=true" >> "$GITHUB_OUTPUT"
         fi
 
+    - id: overlay
+      if: steps.guard.outputs.skip != 'true' && github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name != github.repository
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+      run: |
+        set -euo pipefail
+
+        git fetch --no-tags --depth=1 origin "refs/pull/${PR_NUMBER}/head"
+        fetched_sha="$(git rev-parse FETCH_HEAD)"
+        if [ "$fetched_sha" != "$PR_HEAD_SHA" ]; then
+          echo "::notice title=alint::Skipped. Fetched PR head ($fetched_sha) does not match event head ($PR_HEAD_SHA)."
+          exit 1
+        fi
+
+        gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" \
+          --jq '.[] | select(.status != "removed") | .filename' | while IFS= read -r path; do
+          [ -n "$path" ] || continue
+          case "$path" in
+            /*|*../*|*/..|..|alint.config.*|*/alint.config.*|.alint/*|*/.alint/*|.github/*|node_modules/*|*/node_modules/*) continue ;;
+          esac
+          case "$path" in
+            *.js|*.jsx|*.ts|*.tsx|*.mjs|*.cjs|*.mts|*.cts) ;;
+            *) continue ;;
+          esac
+          tree_entry="$(git ls-tree FETCH_HEAD -- "$path")"
+          [ -n "$tree_entry" ] || continue
+          mode="${tree_entry%% *}"
+          case "$mode" in
+            100644|100755) ;;
+            *) continue ;;
+          esac
+          mkdir -p "$(dirname "$path")"
+          rm -f "$path"
+          git show "FETCH_HEAD:$path" > "$path"
+        done
+
+    - id: oidc
+      if: steps.guard.outputs.skip != 'true' && inputs.oidc-to != ''
+      shell: bash
+      env:
+        ALINT_OIDC_TO: ${{ inputs.oidc-to }}
+        ALINT_WARMUP_TIMEOUT: ${{ inputs.warmup-timeout }}
+      run: |
+        set -euo pipefail
+
+        if [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+          echo "::notice title=alint::Skipped. GitHub Actions OIDC token is unavailable."
+          echo "skip=true" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        app_url="${ALINT_OIDC_TO%/}"
+        oidc_token="$(curl -fsSL \
+          -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+          "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${app_url}" \
+          | jq -r '.value')"
+
+        response_file="$(mktemp)"
+        trap 'rm -f "$response_file"' EXIT
+
+        http_code="$(curl -sS -o "$response_file" -w '%{http_code}' \
+          -H "Authorization: Bearer ${oidc_token}" \
+          "${app_url}/api/v1/actions/provider-config")"
+
+        if [ "$http_code" = "403" ] || [ "$http_code" = "404" ]; then
+          reason="$(jq -r '.error // "Provider not configured."' "$response_file" 2>/dev/null || echo "Provider not configured.")"
+          echo "::notice title=alint::Skipped. ${reason}"
+          echo "skip=true" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        if [ "$http_code" != "200" ]; then
+          echo "::error title=alint::Failed to fetch provider config (HTTP ${http_code})."
+          cat "$response_file" >&2
+          exit 1
+        fi
+
+        config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/alint"
+        mkdir -p "$config_dir"
+        (umask 077 && jq -r '.providerConfigToml' "$response_file" > "$config_dir/config.toml")
+
+        endpoint="$(jq -r '.endpoint // empty' "$response_file")"
+        auth_header="$(node -e '
+          const fs = require("node:fs")
+          const toml = JSON.parse(fs.readFileSync(process.argv[1], "utf8")).providerConfigToml || ""
+          const match = toml.match(/Authorization\s*=\s*"([^"]+)"/)
+          if (match) process.stdout.write(match[1])
+        ' "$response_file")"
+
+        if [ -n "$auth_header" ]; then
+          echo "::add-mask::$auth_header"
+        fi
+
+        if [ -n "$endpoint" ] && [ "${ALINT_WARMUP_TIMEOUT:-300}" != "0" ]; then
+          endpoint="${endpoint%/}"
+          if [ -n "$auth_header" ]; then
+            curl -fsSL --http1.1 --max-time "${ALINT_WARMUP_TIMEOUT:-300}" \
+              -H "Authorization: ${auth_header}" \
+              "${endpoint}/models" > /dev/null
+          else
+            curl -fsSL --http1.1 --max-time "${ALINT_WARMUP_TIMEOUT:-300}" \
+              "${endpoint}/models" > /dev/null
+          fi
+        fi
+
     - id: install
-      if: steps.guard.outputs.skip != 'true'
+      if: steps.guard.outputs.skip != 'true' && steps.oidc.outputs.skip != 'true'
       shell: bash
       working-directory: ${{ inputs.working-directory }}
       env:
@@ -91,7 +217,7 @@ runs:
           echo "command=alint" >> "$GITHUB_OUTPUT"
         fi
 
-    - if: steps.guard.outputs.skip != 'true' && inputs.provider-endpoint != ''
+    - if: steps.guard.outputs.skip != 'true' && steps.oidc.outputs.skip != 'true' && inputs.provider-endpoint != ''
       shell: bash
       env:
         ALINT: ${{ steps.install.outputs.command }}
@@ -105,7 +231,7 @@ runs:
           --provider-model "$ALINT_MODEL" \
           ${ALINT_API_KEY:+--provider-header "Authorization=Bearer $ALINT_API_KEY"}
 
-    - if: steps.guard.outputs.skip != 'true' && inputs.provider-config != ''
+    - if: steps.guard.outputs.skip != 'true' && steps.oidc.outputs.skip != 'true' && inputs.provider-config != ''
       shell: bash
       env:
         ALINT_CONFIG: ${{ inputs.provider-config }}
@@ -115,7 +241,7 @@ runs:
         mkdir -p "$directory"
         (umask 077 && printf '%s\n' "$ALINT_CONFIG" > "$directory/config.toml")
 
-    - if: steps.guard.outputs.skip != 'true'
+    - if: steps.guard.outputs.skip != 'true' && steps.oidc.outputs.skip != 'true'
       shell: bash
       working-directory: ${{ inputs.working-directory }}
       env:
@@ -123,7 +249,7 @@ runs:
       run: |
         "$ALINT" plugin install
 
-    - if: steps.guard.outputs.skip != 'true'
+    - if: steps.guard.outputs.skip != 'true' && steps.oidc.outputs.skip != 'true'
       uses: actions/cache@v4
       with:
         path: ${{ inputs.working-directory }}/.alintcache
@@ -134,7 +260,7 @@ runs:
           alint-${{ runner.os }}-
 
     - id: run
-      if: steps.guard.outputs.skip != 'true'
+      if: steps.guard.outputs.skip != 'true' && steps.oidc.outputs.skip != 'true'
       shell: bash
       working-directory: ${{ inputs.working-directory }}
       env:
@@ -142,5 +268,6 @@ runs:
         GITHUB_TOKEN: ${{ inputs.github-token }}
         INPUT_CHECK_NAME: ${{ inputs.check-name }}
         INPUT_FILES: ${{ inputs.files }}
+        INPUT_FLAGS: ${{ inputs.flags }}
       run: |
         node "$GITHUB_ACTION_PATH/dist/index.mjs"

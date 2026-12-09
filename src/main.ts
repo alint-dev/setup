@@ -13,7 +13,7 @@ import { number, object, optional, parse, string } from 'valibot'
 import { filterToChangedLines, toChangedLines } from './changes'
 import { formatSummary, formatTitle, formatUsage, toAnnotations, toConclusion, toFindings } from './findings'
 import { listComparedFiles, listPullRequestFiles, publishCheckRun, publishSummaryComment } from './github'
-import { runAlint } from './lint'
+import { parseFlags, runAlint } from './lint'
 
 type Event = InferOutput<typeof eventSchema>
 
@@ -49,10 +49,11 @@ export async function run(env: NodeJS.ProcessEnv, cwd: string): Promise<void> {
   const sha = pullRequest?.head.sha ?? required(env, 'GITHUB_SHA')
   const toRepositoryPath = (filePath: string) => relative(workspace, resolve(cwd, filePath))
 
+  const extraFlags = parseFlags(env.INPUT_FLAGS ?? '')
   const scope = await resolveScope(repository, event, env.INPUT_FILES ?? '', cwd, workspace)
   const result: RunResult = scope.targets.length === 0
     ? { diagnostics: [], usage: { inputTokens: 0, outputTokens: 0 } }
-    : await runAlint(required(env, 'ALINT_COMMAND'), scope.targets, cwd)
+    : await runAlint(required(env, 'ALINT_COMMAND'), scope.targets, cwd, extraFlags)
   const diagnostics = scope.changedLines === undefined
     ? result.diagnostics
     : filterToChangedLines(result.diagnostics, scope.changedLines, toRepositoryPath)
