@@ -34,44 +34,50 @@ export const summaryMarker = '<!-- alint-summary -->'
 
 const suggestionParagraph = /\n\s*Suggestion:/u
 
-// GitHub rejects a comment or a check summary above 65536 characters.
-// One row is a few hundred characters, so this cap keeps the table far below the limit.
+// GitHub rejects a comment or a check summary above 65535 characters.
+// The row count keeps the table readable. The length budget keeps it under the GitHub limit,
+// because one row can hold a long message and a long suggestion.
+// JavaScript counts UTF-16 code units. That count is never less than the GitHub count, so the budget is safe.
 const maxSummaryRows = 100
+export const maxSummaryLength = 60_000
 
 export function formatSummary(findings: readonly Finding[], context: SummaryContext): string {
   const icon = toConclusion(findings) === 'failure' ? '❌' : findings.length > 0 ? '⚠️' : '✅'
   const shortSha = context.sha.slice(0, 7)
-  const lines = [summaryMarker, `### ${icon} alint · ${formatTitle(findings)}`, '']
-
-  if (findings.length === 0) {
-    lines.push(`Checked the changes at \`${shortSha}\`.`)
-  }
-  else {
-    lines.push('| | Location | Rule | Finding |', '| --- | --- | --- | --- |')
-
-    for (const finding of findings.slice(0, maxSummaryRows)) {
-      const link = `${context.serverUrl}/${context.repository}/blob/${context.sha}/${encodeURI(finding.path)}#L${finding.line}`
-      const detail = finding.suggestion === undefined
-        ? escapeCell(finding.message)
-        : `${escapeCell(finding.message)}<br><sub>💡 ${escapeCell(finding.suggestion)}</sub>`
-
-      lines.push(`| ${finding.severity === 'error' ? '❌' : '⚠️'} | [\`${finding.path}:${finding.line}\`](${link}) | \`${finding.ruleId}\` | ${detail} |`)
-    }
-
-    if (findings.length > maxSummaryRows) {
-      lines.push('', `${findings.length - maxSummaryRows} more findings are in the check annotations.`)
-    }
-  }
-
+  const head = [summaryMarker, `### ${icon} alint · ${formatTitle(findings)}`, '']
   const footer = [
     `Commit \`${shortSha}\``,
     context.runUrl === undefined ? undefined : `[run](${context.runUrl})`,
     context.usage,
   ].filter(part => part !== undefined)
+  const tail = ['', `<sub>${footer.join(' · ')}</sub>`]
 
-  lines.push('', `<sub>${footer.join(' · ')}</sub>`)
+  if (findings.length === 0) {
+    return [...head, `Checked the changes at \`${shortSha}\`.`, ...tail].join('\n')
+  }
 
-  return lines.join('\n')
+  const table = ['| | Location | Rule | Finding |', '| --- | --- | --- | --- |']
+  // Reserve room for the overflow line. Its count never has more digits than the finding count.
+  const overflowReserve = formatOverflow(findings.length).join('\n').length + 1
+  let length = [...head, ...table, ...tail].join('\n').length + overflowReserve
+
+  for (const finding of findings.slice(0, maxSummaryRows)) {
+    const row = formatRow(finding, context)
+
+    // Each row also adds the line break before it.
+    if (length + 1 + row.length > maxSummaryLength) {
+      break
+    }
+
+    table.push(row)
+    length += 1 + row.length
+  }
+
+  const shown = table.length - 2
+  const overflow = findings.length > shown ? formatOverflow(findings.length - shown) : []
+
+  // A table without rows renders as an empty header, so it goes away.
+  return [...head, ...(shown > 0 ? table : []), ...overflow, ...tail].join('\n')
 }
 
 export function formatTitle(findings: readonly Finding[]): string {
@@ -146,6 +152,19 @@ export function toFindings(
 
 function escapeCell(value: string): string {
   return value.replaceAll('|', '\\|').replaceAll(/\s*\n\s*/gu, ' ')
+}
+
+function formatOverflow(count: number): string[] {
+  return ['', `${count} more findings are in the check annotations.`]
+}
+
+function formatRow(finding: Finding, context: SummaryContext): string {
+  const link = `${context.serverUrl}/${context.repository}/blob/${context.sha}/${encodeURI(finding.path)}#L${finding.line}`
+  const detail = finding.suggestion === undefined
+    ? escapeCell(finding.message)
+    : `${escapeCell(finding.message)}<br><sub>💡 ${escapeCell(finding.suggestion)}</sub>`
+
+  return `| ${finding.severity === 'error' ? '❌' : '⚠️'} | [\`${finding.path}:${finding.line}\`](${link}) | \`${finding.ruleId}\` | ${detail} |`
 }
 
 function pluralize(count: number, noun: string): string {
