@@ -2,7 +2,7 @@ import type { Diagnostic } from './output'
 
 import { describe, expect, it } from 'vitest'
 
-import { formatSummary, formatTitle, formatUsage, summaryMarker, toAnnotations, toConclusion, toFindings } from './findings'
+import { formatSummary, formatTitle, formatUsage, maxSummaryLength, summaryMarker, toAnnotations, toConclusion, toFindings } from './findings'
 
 const context = { repository: 'acme/app', serverUrl: 'https://github.com', sha: '0123456789abcdef', usage: '1,000 input / 234 output tokens' }
 const identity = (filePath: string) => filePath
@@ -110,5 +110,33 @@ describe('findings', () => {
 
     expect(summary.split('\n').filter(line => line.startsWith('| ⚠️'))).toHaveLength(100)
     expect(summary).toContain('3 more findings are in the check annotations.')
+  })
+
+  it('keeps a summary of long findings under the GitHub length limit', () => {
+    const findings = toFindings(
+      Array.from({ length: 100 }, (_, index) => diagnostic({
+        evidence: { suggestion: 'Move the call behind the port. '.repeat(10) },
+        loc: { start: { column: 1, line: index + 1 } },
+        message: 'The handler reads the database directly. '.repeat(10),
+      })),
+      identity,
+    )
+    const summary = formatSummary(findings, { ...context, runUrl: 'https://github.com/acme/app/actions/runs/7' })
+    const rows = summary.split('\n').filter(line => line.startsWith('| ⚠️')).length
+
+    expect(summary.length).toBeLessThanOrEqual(maxSummaryLength)
+    expect(rows).toBeGreaterThan(0)
+    expect(rows).toBeLessThan(100)
+    expect(summary).toContain(`${100 - rows} more findings are in the check annotations.`)
+    expect(summary.endsWith('</sub>')).toBe(true)
+  })
+
+  it('reports every finding as overflow when one row exceeds the budget', () => {
+    const findings = toFindings([diagnostic({ message: 'x'.repeat(maxSummaryLength) })], identity)
+    const summary = formatSummary(findings, context)
+
+    expect(summary.length).toBeLessThanOrEqual(maxSummaryLength)
+    expect(summary).not.toContain('| ⚠️')
+    expect(summary).toContain('1 more findings are in the check annotations.')
   })
 })

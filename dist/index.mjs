@@ -518,28 +518,42 @@ const maxSummaryRows = 100;
 function formatSummary(findings, context) {
 	const icon = toConclusion(findings) === "failure" ? "❌" : findings.length > 0 ? "⚠️" : "✅";
 	const shortSha = context.sha.slice(0, 7);
-	const lines = [
+	const head = [
 		summaryMarker,
 		`### ${icon} alint · ${formatTitle(findings)}`,
 		""
 	];
-	if (findings.length === 0) lines.push(`Checked the changes at \`${shortSha}\`.`);
-	else {
-		lines.push("| | Location | Rule | Finding |", "| --- | --- | --- | --- |");
-		for (const finding of findings.slice(0, maxSummaryRows)) {
-			const link = `${context.serverUrl}/${context.repository}/blob/${context.sha}/${encodeURI(finding.path)}#L${finding.line}`;
-			const detail = finding.suggestion === void 0 ? escapeCell(finding.message) : `${escapeCell(finding.message)}<br><sub>💡 ${escapeCell(finding.suggestion)}</sub>`;
-			lines.push(`| ${finding.severity === "error" ? "❌" : "⚠️"} | [\`${finding.path}:${finding.line}\`](${link}) | \`${finding.ruleId}\` | ${detail} |`);
-		}
-		if (findings.length > maxSummaryRows) lines.push("", `${findings.length - maxSummaryRows} more findings are in the check annotations.`);
-	}
-	const footer = [
+	const tail = ["", `<sub>${[
 		`Commit \`${shortSha}\``,
 		context.runUrl === void 0 ? void 0 : `[run](${context.runUrl})`,
 		context.usage
-	].filter((part) => part !== void 0);
-	lines.push("", `<sub>${footer.join(" · ")}</sub>`);
-	return lines.join("\n");
+	].filter((part) => part !== void 0).join(" · ")}</sub>`];
+	if (findings.length === 0) return [
+		...head,
+		`Checked the changes at \`${shortSha}\`.`,
+		...tail
+	].join("\n");
+	const table = ["| | Location | Rule | Finding |", "| --- | --- | --- | --- |"];
+	const overflowReserve = formatOverflow(findings.length).join("\n").length + 1;
+	let length = [
+		...head,
+		...table,
+		...tail
+	].join("\n").length + overflowReserve;
+	for (const finding of findings.slice(0, maxSummaryRows)) {
+		const row = formatRow(finding, context);
+		if (length + 1 + row.length > 6e4) break;
+		table.push(row);
+		length += 1 + row.length;
+	}
+	const shown = table.length - 2;
+	const overflow = findings.length > shown ? formatOverflow(findings.length - shown) : [];
+	return [
+		...head,
+		...shown > 0 ? table : [],
+		...overflow,
+		...tail
+	].join("\n");
 }
 function formatTitle(findings) {
 	if (findings.length === 0) return "No findings";
@@ -582,6 +596,14 @@ function toFindings(diagnostics, toRepositoryPath) {
 }
 function escapeCell(value) {
 	return value.replaceAll("|", "\\|").replaceAll(/\s*\n\s*/gu, " ");
+}
+function formatOverflow(count) {
+	return ["", `${count} more findings are in the check annotations.`];
+}
+function formatRow(finding, context) {
+	const link = `${context.serverUrl}/${context.repository}/blob/${context.sha}/${encodeURI(finding.path)}#L${finding.line}`;
+	const detail = finding.suggestion === void 0 ? escapeCell(finding.message) : `${escapeCell(finding.message)}<br><sub>💡 ${escapeCell(finding.suggestion)}</sub>`;
+	return `| ${finding.severity === "error" ? "❌" : "⚠️"} | [\`${finding.path}:${finding.line}\`](${link}) | \`${finding.ruleId}\` | ${detail} |`;
 }
 function pluralize(count, noun) {
 	return `${count} ${noun}${count === 1 ? "" : "s"}`;
